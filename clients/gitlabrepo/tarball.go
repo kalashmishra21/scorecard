@@ -40,10 +40,11 @@ const (
 )
 
 var (
-	errTarballNotFound  = errors.New("tarball not found")
-	errTarballCorrupted = errors.New("corrupted tarball")
-	errZipSlip          = errors.New("ZipSlip path detected")
-	errTooManyRedirects = errors.New("stopped after 10 redirects")
+	errTarballNotFound   = errors.New("tarball not found")
+	errTarballCorrupted  = errors.New("corrupted tarball")
+	errTarballHTTPStatus = errors.New("archive request returned unsuccessful HTTP status")
+	errZipSlip           = errors.New("ZipSlip path detected")
+	errTooManyRedirects  = errors.New("stopped after 10 redirects")
 )
 
 func extractAndValidateArchivePath(path, dest string) (string, error) {
@@ -123,6 +124,21 @@ func (handler *tarballHandler) setup() error {
 func (handler *tarballHandler) getTarball() error {
 	url := fmt.Sprintf("https://%s/api/v4/projects/%d/repository/archive.tar.gz?sha=%s",
 		handler.repourl.Host(), handler.repo.ID, handler.commitSHA)
+	resp, err := handler.apiRequest(url)
+	if err != nil {
+		return fmt.Errorf("gitlab.apiFunction: %w", err)
+	}
+	defer resp.Body.Close()
+
+	// Keep the existing empty-repository behavior for 400/404. Other archive
+	// responses must not be copied and mistaken for repository data.
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusBadRequest:
+		return fmt.Errorf("%w: HTTP %s", errTarballNotFound, resp.Status)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%w: %s", errTarballHTTPStatus, resp.Status)
+	}
 
 	// Create a temp file.  This automatically appends a random number to the name.
 	tempDir, err := os.MkdirTemp("", repoDir)
@@ -134,9 +150,8 @@ func (handler *tarballHandler) getTarball() error {
 		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
 	}
 	defer repoFile.Close()
-	err = handler.apiFunction(url, tempDir, repoFile)
-	if err != nil {
-		return fmt.Errorf("gitlab.apiFunction: %w", err)
+	if _, err := io.Copy(repoFile, resp.Body); err != nil {
+		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
 	}
 	// Gitlab url for pulling combined ci
 	url = fmt.Sprintf("https://%s/api/v4/projects/%d/ci/lint",
@@ -192,9 +207,28 @@ func checkTokenRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func (handler *tarballHandler) apiFunction(url, tempDir string, repoFile *os.File) error {
+	resp, err := handler.apiRequest(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	// Handler 400/404 errors.
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusBadRequest:
+		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
+	}
+	if _, err := io.Copy(repoFile, resp.Body); err != nil {
+		// If the incoming tarball is corrupted or the server times out.
+		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
+	}
+	return nil
+}
+
+func (handler *tarballHandler) apiRequest(url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(handler.ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return fmt.Errorf("http.NewRequestWithContext: %w", err)
+		return nil, fmt.Errorf("http.NewRequestWithContext: %w", err)
 	}
 	if token := tokenForHost(handler.repourl.Host()); token != "" {
 		req.Header.Set("PRIVATE-TOKEN", token)
@@ -209,20 +243,9 @@ func (handler *tarballHandler) apiFunction(url, tempDir string, repoFile *os.Fil
 	client.CheckRedirect = checkTokenRedirect
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
+		return nil, fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
 	}
-	defer resp.Body.Close()
-
-	// Handler 400/404 errors.
-	switch resp.StatusCode {
-	case http.StatusNotFound, http.StatusBadRequest:
-		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
-	}
-	if _, err := io.Copy(repoFile, resp.Body); err != nil {
-		// If the incoming tarball is corrupted or the server times out.
-		return fmt.Errorf("%w io.Copy: %w", errTarballNotFound, err)
-	}
-	return nil
+	return resp, nil
 }
 
 //nolint:gocognit
